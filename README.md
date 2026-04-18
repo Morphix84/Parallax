@@ -1,67 +1,110 @@
 # Parallax — Webcam Head-Tracked 3D
 
-A single-file browser demo: your webcam tracks your head, and the 3D scene
-updates with **off-axis (head-coupled) perspective projection** so the screen
-behaves like a window into a virtual room. Move left / right / up / down /
-forward / back and the scene parallaxes appropriately.
+A single-file browser demo. Your webcam tracks your head, and a 3D scene is
+re-rendered every frame with **off-axis (head-coupled) perspective projection**
+so your monitor feels like a window into a virtual room. Move left / right /
+up / down / forward / back and the scene parallaxes accordingly.
 
-## Run it
+Everything is in `index.html` — no build step, no npm install.
 
-`getUserMedia` and ES modules require a real `http(s)` origin — you can't just
-double-click the file. Pick any of these:
+## Launch
+
+`getUserMedia` and ES modules require a real `http(s)` origin, so you can't
+just double-click the file. From this directory (`E:\Github\Parallax`), run
+**any one** of these and leave it running:
 
 ```bash
-# Python 3 (ships with Windows via py launcher)
+# Windows (Python ships via py launcher)
 py -m http.server 8000
 
-# Node
-npx --yes serve .
-
-# PowerShell one-liner (Python)
+# Anywhere with Python on PATH
 python -m http.server 8000
+
+# Anywhere with Node
+npx --yes serve . -l 8000
 ```
 
-Then open <http://localhost:8000> in Chrome / Edge / Firefox and click
-**Enable Webcam & Start**. Grant camera permission when prompted.
+Then open **<http://localhost:8000>** in Chrome, Edge, or Firefox.
 
-## How it works
-
-- **Head tracking:** MediaPipe Tasks Vision `FaceLandmarker` running on the
-  webcam video. We read three landmarks (left eye, right eye, nose). The
-  midpoint gives head X/Y; the inter-ocular distance gives a depth estimate.
-- **Projection:** a manually-computed *off-axis* frustum whose skew is
-  recomputed every frame so the screen corners stay pinned to the same
-  physical pixels. The camera translates with your head but does **not**
-  rotate — that's what sells the "window into a world" illusion.
-- **Scene:** Three.js box room with neon grids + floating cubes at various
-  depths, a hero torus-knot behind the screen plane, and two "poppers" that
-  live *in front of* the screen plane (positive Z).
+1. Click **Enable Webcam & Start** and grant camera permission.
+2. After about a second the webcam preview appears in the bottom-right with
+   cyan dots on your eyes, and the scene starts responding to your head.
+3. Press **F** for fullscreen — the illusion is dramatically stronger when the
+   window chrome isn't fighting the effect.
+4. Sit in your natural posture facing the screen and press **C** to recalibrate
+   that pose as "centered".
 
 ## Controls
 
 | Key | Action |
 | --- | --- |
-| `C` | Recalibrate — set your current pose as the centered/reference pose. Do this when you're sitting comfortably facing the screen. |
-| `D` | Toggle debug HUD (head position, calibration, screen size). |
-| `P` | Toggle webcam preview overlay. |
-| `F` | Toggle fullscreen (illusion is strongest in fullscreen). |
+| `C` | Recalibrate — make your current head pose the reference "centered" pose. |
+| `D` | Toggle debug HUD (head position, calibration state). |
+| `P` | Toggle the webcam preview panel. |
+| `F` | Toggle fullscreen. |
+
+## How it works
+
+- **Head tracking:** MediaPipe Face Detection (`@mediapipe/face_detection`
+  classic "solutions" API) runs on the webcam video. Each frame yields six
+  keypoints; we use the two eye keypoints. Their midpoint drives head X/Y, and
+  the inter-ocular distance drives head Z (closer face = larger distance in the
+  image).
+- **Projection:** a manually-computed **off-axis** frustum, rebuilt every
+  frame. The camera translates with your head but never rotates — that's what
+  sells the "window into another world" illusion. Screen corners stay pinned
+  to the same physical pixels no matter where your head is.
+- **Scene:** Three.js box room with neon floor/ceiling grids, back-wall
+  pillars, 26 floating cubes at varying depths, a hero torus-knot behind the
+  screen plane, and two "poppers" (icosahedron + tetrahedron) that live *in
+  front of* the screen plane for objects that stick out at you.
 
 ## Tips for a convincing effect
 
-1. **Fullscreen** — edges of the window break the illusion; `F` for fullscreen.
-2. **Calibrate** (`C`) while sitting in your natural posture, looking straight at
-   the screen. All parallax is measured as *deviation* from that pose.
-3. **Move slowly at first** — the effect only works if your eyes are where the
-   math thinks they are. Lean a few inches side-to-side, not violent swings.
-4. **Close one eye** — the illusion is computed for a single viewpoint, so it's
-   strongest when you give it only one eye to fool (just like the classic
-   Johnny-Lee Wii-remote demo).
-5. The `screenW` / `screenH` values are a best-guess assuming a typical
-   ~24" monitor. If the effect feels too strong or too weak, tweak `screenH`
-   near the top of the script.
+1. **Fullscreen** — the browser window frame ruins the illusion; hit `F`.
+2. **Calibrate** (`C`) while sitting relaxed and facing the screen squarely.
+   All parallax is measured as *deviation* from whatever pose was active at
+   calibration time.
+3. **Move slowly at first.** The math assumes your eyes are where the tracker
+   thinks they are; gentle leans beat violent swings.
+4. **Close one eye.** The illusion is computed for a single viewpoint — giving
+   it two real eyes to fool (with their own binocular depth cues) dilutes the
+   effect. Same trick Johnny Lee used in the classic Wii-remote demo.
+5. The virtual window's world-space size is a best-guess for a typical ~24"
+   monitor. If the parallax feels too strong or too weak, tweak `screenH`
+   near the top of the module in `index.html`.
+
+## Troubleshooting
+
+**"dbg is not a function"** on start — caused by an Emscripten quirk in
+MediaPipe's Tasks Vision WASM. This build uses the older classic "solutions"
+API instead to sidestep the bug. If you still see the error, you're running a
+cached older `index.html` — **hard-refresh with Ctrl+Shift+R** (or open
+DevTools → Network → tick *Disable cache* → reload).
+
+**Webcam light is on but nothing parallaxes** — check DevTools Console.
+Expected logs on a good boot:
+
+```
+[parallax] creating FaceDetection...
+[parallax] FaceDetection ready.
+```
+
+If you see repeated `faceDetection.send failed` errors, paste the message to
+see which field shape MediaPipe is returning in your version.
+
+**"Couldn't start"** — the status modal echoes the underlying error. Usually
+means either (a) the page is loaded over `file://` instead of `http://` (use
+the server commands above), or (b) webcam permission was denied (check the
+browser's site-permissions panel and re-allow the camera).
+
+**Laggy parallax** — the `short` face model is already the fast one. If it's
+still slow, reduce webcam resolution in `initWebcam()` from 640×480 to
+320×240.
 
 ## Privacy
 
-All processing is local — the webcam stream is only read by MediaPipe running
-in-page. Nothing is uploaded. The only network calls are loading Three.js and
-the MediaPipe model/WASM from public CDNs.
+All processing is local. The webcam stream is only read by the in-page
+MediaPipe instance — nothing is uploaded. Outbound network calls go only to
+public CDNs (`cdn.jsdelivr.net`) to load Three.js and the MediaPipe Face
+Detection model/WASM; no telemetry, no analytics.
