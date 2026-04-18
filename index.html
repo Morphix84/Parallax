@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Parallax — Webcam Head-Tracked 3D</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #05060a; color: #eaeaf2;
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  #app { position: fixed; inset: 0; }
+  canvas.three { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #preview { position: fixed; right: 14px; bottom: 14px; width: 200px; height: 150px;
+    border: 1px solid rgba(255,255,255,0.15); border-radius: 10px; overflow: hidden;
+    background: #111; box-shadow: 0 8px 30px rgba(0,0,0,0.55); }
+  #preview video, #preview canvas { position: absolute; inset: 0; width: 100%; height: 100%;
+    object-fit: cover; transform: scaleX(-1); }
+  #hud { position: fixed; left: 14px; top: 14px; padding: 10px 14px;
+    background: rgba(10,10,14,0.55); backdrop-filter: blur(10px);
+    border: 1px solid rgba(255,255,255,0.08); border-radius: 10px;
+    font-size: 12px; line-height: 1.55; max-width: 420px; }
+  #hud b { color: #9ecbff; }
+  #hud kbd { background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.18);
+    border-radius: 4px; padding: 1px 6px; font-family: ui-monospace, Menlo, monospace; font-size: 11px; }
+  #dbg { margin-top: 6px; color: #b6b8c2; font-family: ui-monospace, Menlo, monospace;
+    font-size: 11px; white-space: pre; display: none; }
+  #status { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    padding: 22px 26px; background: rgba(10,10,14,0.9); border: 1px solid rgba(255,255,255,0.1);
+    border-radius: 12px; font-size: 14px; text-align: center; max-width: 460px; }
+  #status small { color: #a7a9b4; display: block; margin-top: 6px; }
+  button { background: #2d6cdf; color: white; border: 0; padding: 10px 18px; border-radius: 8px;
+    font-size: 14px; cursor: pointer; margin-top: 14px; }
+  button:hover { background: #3a7ef0; }
+  button:disabled { opacity: 0.5; cursor: default; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="preview" class="hidden">
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="overlay"></canvas>
+</div>
+<div id="hud" class="hidden">
+  <div><b>Parallax 3D</b> — move your head side-to-side and up/down. Lean forward/back for depth.</div>
+  <div style="margin-top:6px;">
+    <kbd>C</kbd> recalibrate center &middot;
+    <kbd>D</kbd> debug &middot;
+    <kbd>P</kbd> toggle preview &middot;
+    <kbd>F</kbd> fullscreen
+  </div>
+  <div id="dbg"></div>
+</div>
+<div id="status">
+  <div><b>Webcam Head-Tracked 3D Parallax</b></div>
+  <small>Your webcam is used only for face tracking. Nothing leaves your device.</small>
+  <button id="start">Enable Webcam &amp; Start</button>
+  <small style="margin-top:10px;">Needs http(s) — open via a local server (see README).</small>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"
+  }
+}
+</script>
+
+<!-- MediaPipe "solutions" Face Detection (classic, stable) -->
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_detection@0.4.1646425229/face_detection.js" crossorigin="anonymous"></script>
+
+<script type="module">
+import * as THREE from "three";
+
+const startBtn = document.getElementById('start');
+const statusEl = document.getElementById('status');
+const hud = document.getElementById('hud');
+const preview = document.getElementById('preview');
+const video = document.getElementById('video');
+const overlay = document.getElementById('overlay');
+const octx = overlay.getContext('2d');
+const dbg = document.getElementById('dbg');
+
+let renderer, scene, camera;
+let landmarker;
+let showDebug = false;
+let showPreview = true;
+let calibrateRequested = false;
+
+// World-space head position (smoothed) and target.
+const head = { x: 0, y: 0, z: 2.2 };
+const headTarget = { x: 0, y: 0, z: 2.2 };
+
+// Calibration: what image-space face position counts as "centered".
+let centerX = 0.5, centerY = 0.5, baseIod = 0.12;
+let lastFaceSeen = 0;
+
+// Virtual "window" (monitor) size in world units. Updated from aspect ratio.
+let screenW = 2.4, screenH = 1.35;
+const BASE_Z = 2.2;
+
+// ---------------- Three.js scene ----------------
+function initThree() {
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.domElement.className = 'three';
+  document.getElementById('app').appendChild(renderer.domElement);
+
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x05060a);
+  scene.fog = new THREE.Fog(0x05060a, 4, 14);
+
+  camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.05, 100);
+  camera.position.set(0, 0, head.z);
+
+  buildScene();
+  updateScreenSize();
+
+  window.addEventListener('resize', () => {
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    updateScreenSize();
+  });
+
+  animate();
+}
+
+function updateScreenSize() {
+  const aspect = window.innerWidth / window.innerHeight;
+  screenH = 1.35;
+  screenW = screenH * aspect;
+  rebuildFrame();
+}
+
+function buildScene() {
+  // --- Lights ---
+  scene.add(new THREE.AmbientLight(0x404058, 0.45));
+  const key = new THREE.DirectionalLight(0xffe0b8, 0.9);
+  key.position.set(2, 3, 2);
+  scene.add(key);
+  const rim = new THREE.PointLight(0x5aa9ff, 2.0, 12);
+  rim.position.set(-1.8, 0.8, -3.2);
+  scene.add(rim);
+  const rim2 = new THREE.PointLight(0xff4d8a, 1.6, 12);
+  rim2.position.set(1.8, -0.6, -4.5);
+  scene.add(rim2);
+
+  // --- Room (inward-facing box behind the screen plane) ---
+  const roomW = 6, roomH = 3.6, roomD = 6.2;
+  const room = new THREE.Mesh(
+    new THREE.BoxGeometry(roomW, roomH, roomD),
+    new THREE.MeshStandardMaterial({
+      color: 0x181923, roughness: 0.92, metalness: 0.0, side: THREE.BackSide,
+    })
+  );
+  room.position.set(0, 0, -roomD / 2);
+  scene.add(room);
+
+  // Neon grids on floor / ceiling for strong parallax cues
+  const floorGrid = new THREE.GridHelper(Math.max(roomW, roomD), 24, 0x00e5ff, 0x0e2a3c);
+  floorGrid.position.set(0, -roomH / 2 + 0.002, -roomD / 2);
+  scene.add(floorGrid);
+
+  const ceilGrid = new THREE.GridHelper(Math.max(roomW, roomD), 24, 0xff3aa3, 0x331033);
+  ceilGrid.position.set(0, roomH / 2 - 0.002, -roomD / 2);
+  scene.add(ceilGrid);
+
+  // Back-wall pillars (strong depth cues)
+  for (let i = -2; i <= 2; i++) {
+    const m = new THREE.Mesh(
+      new THREE.BoxGeometry(0.16, roomH * 0.82, 0.16),
+      new THREE.MeshStandardMaterial({
+        color: 0x2a3148, roughness: 0.55,
+        emissive: 0x0a1230, emissiveIntensity: 0.6,
+      })
+    );
+    m.position.set(i * 1.1, 0, -roomD + 0.2);
+    scene.add(m);
+  }
+
+  // --- Floating objects at various depths ---
+  const movers = [];
+  for (let i = 0; i < 26; i++) {
+    const size = 0.14 + Math.random() * 0.36;
+    const color = new THREE.Color().setHSL(Math.random(), 0.7, 0.55);
+    const m = new THREE.Mesh(
+      new THREE.BoxGeometry(size, size, size),
+      new THREE.MeshStandardMaterial({
+        color, roughness: 0.3, metalness: 0.35,
+        emissive: color, emissiveIntensity: 0.22,
+      })
+    );
+    m.position.set(
+      (Math.random() * 2 - 1) * (roomW / 2 - 0.6),
+      (Math.random() * 2 - 1) * (roomH / 2 - 0.6),
+      -0.4 - Math.random() * (roomD - 1.2)
+    );
+    m.rotation.set(Math.random() * Math.PI, Math.random() * Math.PI, 0);
+    m.userData.spin = { x: (Math.random() - 0.5) * 0.6, y: (Math.random() - 0.5) * 0.6 };
+    scene.add(m);
+    movers.push(m);
+  }
+
+  // Hero torus-knot behind the screen
+  const knot = new THREE.Mesh(
+    new THREE.TorusKnotGeometry(0.48, 0.14, 200, 32),
+    new THREE.MeshStandardMaterial({
+      color: 0x9ecbff, roughness: 0.15, metalness: 0.85,
+      emissive: 0x1a3a6e, emissiveIntensity: 0.55,
+    })
+  );
+  knot.position.set(0, 0, -2.4);
+  knot.userData.spin = { x: 0.15, y: 0.25 };
+  scene.add(knot);
+  movers.push(knot);
+
+  // Poppers that live IN FRONT of the screen plane (positive Z)
+  const popper1 = new THREE.Mesh(
+    new THREE.IcosahedronGeometry(0.13, 0),
+    new THREE.MeshStandardMaterial({
+      color: 0xffde6a, roughness: 0.22, metalness: 0.65,
+      emissive: 0xffa020, emissiveIntensity: 0.6, flatShading: true,
+    })
+  );
+  popper1.position.set(0.55, -0.28, 0.55);
+  popper1.userData.spin = { x: 0.6, y: 0.9 };
+  scene.add(popper1);
+  movers.push(popper1);
+
+  const popper2 = new THREE.Mesh(
+    new THREE.TetrahedronGeometry(0.16, 0),
+    new THREE.MeshStandardMaterial({
+      color: 0x7fffb5, roughness: 0.22, metalness: 0.45,
+      emissive: 0x107040, emissiveIntensity: 0.55, flatShading: true,
+    })
+  );
+  popper2.position.set(-0.62, 0.32, 0.42);
+  popper2.userData.spin = { x: 0.4, y: -0.7 };
+  scene.add(popper2);
+  movers.push(popper2);
+
+  scene.userData.movers = movers;
+
+  // Thin frame at the screen plane to sell the "window" illusion
+  const frameMat = new THREE.LineBasicMaterial({
+    color: 0x2c2f3e, transparent: true, opacity: 0.7,
+  });
+  const frameGeom = new THREE.BufferGeometry();
+  const frame = new THREE.LineSegments(frameGeom, frameMat);
+  scene.add(frame);
+  scene.userData.frame = frame;
+}
+
+function rebuildFrame() {
+  if (!scene?.userData?.frame) return;
+  const fw = screenW / 2, fh = screenH / 2;
+  const pts = new Float32Array([
+    -fw, -fh, 0,   fw, -fh, 0,
+     fw, -fh, 0,   fw,  fh, 0,
+     fw,  fh, 0,  -fw,  fh, 0,
+    -fw,  fh, 0,  -fw, -fh, 0,
+  ]);
+  scene.userData.frame.geometry.setAttribute('position', new THREE.BufferAttribute(pts, 3));
+}
+
+// Off-axis (head-coupled) perspective projection.
+// Screen plane is z=0, centered at origin. Camera sits at (hx, hy, hz) looking down -Z,
+// and the frustum is skewed so that the screen corners always map to the same NDC edges.
+function setOffAxisProjection() {
+  const near = 0.05, far = 100;
+  const hx = head.x, hy = head.y, hz = Math.max(head.z, 0.25);
+  const l = (-screenW / 2 - hx) * near / hz;
+  const r = ( screenW / 2 - hx) * near / hz;
+  const b = (-screenH / 2 - hy) * near / hz;
+  const t = ( screenH / 2 - hy) * near / hz;
+  camera.projectionMatrix.makePerspective(l, r, t, b, near, far);
+  camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+  camera.position.set(hx, hy, hz);
+  camera.quaternion.identity();
+}
+
+let lastT = performance.now();
+function animate() {
+  requestAnimationFrame(animate);
+  const now = performance.now();
+  const dt = Math.min(0.05, (now - lastT) / 1000);
+  lastT = now;
+
+  // Exponential smoothing toward head target.
+  const a = 1 - Math.exp(-dt * 14);
+  head.x += (headTarget.x - head.x) * a;
+  head.y += (headTarget.y - head.y) * a;
+  head.z += (headTarget.z - head.z) * a;
+
+  setOffAxisProjection();
+
+  for (const m of (scene.userData.movers || [])) {
+    m.rotation.x += (m.userData.spin?.x || 0) * dt;
+    m.rotation.y += (m.userData.spin?.y || 0) * dt;
+  }
+
+  renderer.render(scene, camera);
+
+  if (showDebug) {
+    const sinceFace = (now - lastFaceSeen) / 1000;
+    dbg.textContent =
+      `head   x=${head.x.toFixed(2)}  y=${head.y.toFixed(2)}  z=${head.z.toFixed(2)}\n` +
+      `target x=${headTarget.x.toFixed(2)}  y=${headTarget.y.toFixed(2)}  z=${headTarget.z.toFixed(2)}\n` +
+      `screen W=${screenW.toFixed(2)}  H=${screenH.toFixed(2)}\n` +
+      `face seen: ${isFinite(sinceFace) ? sinceFace.toFixed(1) + 's ago' : 'never'}`;
+  }
+}
+
+// ---------------- Face tracking (MediaPipe solutions API) ----------------
+let faceDetection;
+let lastKeypoints = null;
+
+async function initFaceLandmarker() {
+  if (typeof FaceDetection === 'undefined') {
+    throw new Error("FaceDetection global missing — the MediaPipe script didn't load. Check the network tab.");
+  }
+  console.log('[parallax] creating FaceDetection...');
+  faceDetection = new FaceDetection({
+    locateFile: (file) =>
+      `https://cdn.jsdelivr.net/npm/@mediapipe/face_detection@0.4.1646425229/${file}`,
+  });
+  faceDetection.setOptions({
+    model: 'short',        // fast short-range model (< 2m)
+    minDetectionConfidence: 0.5,
+  });
+  faceDetection.onResults(onFaceResults);
+  await faceDetection.initialize();
+  console.log('[parallax] FaceDetection ready.');
+}
+
+async function initWebcam() {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' },
+    audio: false,
+  });
+  video.srcObject = stream;
+  await new Promise((res) => (video.onloadedmetadata = res));
+  await video.play();
+  overlay.width = video.videoWidth;
+  overlay.height = video.videoHeight;
+}
+
+// MediaPipe Face Detection keypoint indices (relativeKeypoints):
+// 0: right eye, 1: left eye, 2: nose tip, 3: mouth center, 4: right ear, 5: left ear.
+function onFaceResults(results) {
+  const t = performance.now();
+  const det = results.detections && results.detections[0];
+  if (!det) {
+    lastKeypoints = null;
+    if (showPreview) octx.clearRect(0, 0, overlay.width, overlay.height);
+    return;
+  }
+
+  // Property shape varies across @mediapipe/face_detection versions:
+  //   newer: det.landmarks (array of {x,y})
+  //   older: det.locationData.relativeKeypoints
+  const kps = det.landmarks || det.locationData?.relativeKeypoints;
+  if (!kps || kps.length < 2) {
+    if (!window.__parallaxLoggedShape) {
+      console.log('[parallax] detection shape sample:', det);
+      window.__parallaxLoggedShape = true;
+    }
+    return;
+  }
+  const R = kps[0], L = kps[1]; // right eye (user's), left eye (user's)
+  const cx = (L.x + R.x) * 0.5;
+  const cy = (L.y + R.y) * 0.5;
+  const iod = Math.hypot(R.x - L.x, R.y - L.y);
+
+  if (calibrateRequested) {
+    centerX = cx;
+    centerY = cy;
+    baseIod = Math.max(iod, 0.04);
+    calibrateRequested = false;
+  }
+
+  const nx = cx - centerX;
+  const ny = cy - centerY;
+  const xScale = 2.6;
+  const yScale = 2.0;
+  const depthRatio = baseIod / Math.max(iod, 0.02);
+  const minZ = 0.6, maxZ = 5.0;
+
+  headTarget.x = nx * xScale;
+  headTarget.y = -ny * yScale;
+  headTarget.z = Math.max(minZ, Math.min(maxZ, BASE_Z * depthRatio));
+  lastFaceSeen = t;
+
+  lastKeypoints = kps;
+  if (showPreview) drawOverlay(kps);
+}
+
+async function faceLoop() {
+  if (video.readyState >= 2) {
+    try {
+      await faceDetection.send({ image: video });
+    } catch (e) {
+      console.error('[parallax] faceDetection.send failed:', e);
+    }
+  }
+  requestAnimationFrame(faceLoop);
+}
+
+// Keep a wrapper name so the start() block still reads naturally.
+function processFace() { faceLoop(); }
+
+function drawOverlay(kps) {
+  // Overlay is CSS-mirrored along with the video, so draw in raw image coords.
+  octx.clearRect(0, 0, overlay.width, overlay.height);
+  const eyes = [kps[0], kps[1], kps[2]];
+  octx.fillStyle = '#00e5ff';
+  for (const p of eyes) {
+    octx.beginPath();
+    octx.arc(p.x * overlay.width, p.y * overlay.height, 3, 0, Math.PI * 2);
+    octx.fill();
+  }
+  octx.strokeStyle = 'rgba(0,229,255,0.75)';
+  octx.lineWidth = 1.5;
+  octx.beginPath();
+  octx.moveTo(kps[0].x * overlay.width, kps[0].y * overlay.height);
+  octx.lineTo(kps[1].x * overlay.width, kps[1].y * overlay.height);
+  octx.stroke();
+}
+
+// ---------------- Keyboard ----------------
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'c' || e.key === 'C') {
+    calibrateRequested = true;
+  } else if (e.key === 'd' || e.key === 'D') {
+    showDebug = !showDebug;
+    dbg.style.display = showDebug ? 'block' : 'none';
+  } else if (e.key === 'p' || e.key === 'P') {
+    showPreview = !showPreview;
+    preview.classList.toggle('hidden', !showPreview);
+  } else if (e.key === 'f' || e.key === 'F') {
+    if (!document.fullscreenElement) document.documentElement.requestFullscreen();
+    else document.exitFullscreen();
+  }
+});
+
+// ---------------- Start ----------------
+startBtn.addEventListener('click', async () => {
+  startBtn.disabled = true;
+  statusEl.querySelector('div').innerHTML = 'Loading face model &amp; starting webcam...';
+  try {
+    initThree();
+    await initWebcam();
+    await initFaceLandmarker();
+    statusEl.classList.add('hidden');
+    hud.classList.remove('hidden');
+    preview.classList.remove('hidden');
+    processFace();
+    // Auto-calibrate ~1.2s after start so the user has time to face the camera.
+    setTimeout(() => { calibrateRequested = true; }, 1200);
+  } catch (err) {
+    console.error(err);
+    statusEl.innerHTML =
+      `<div><b>Couldn't start.</b></div>` +
+      `<small>${(err && (err.message || err)) || 'Unknown error'}</small>` +
+      `<small>Make sure you're on http(s) (not file://) and that webcam permission is granted.</small>`;
+  }
+});
+</script>
+</body>
+</html>
